@@ -27,6 +27,14 @@ services:
       # 浏览器解不了红果等 HEVC 视频时由 NAS 用 ffmpeg 转成 H.264：auto 只在没有画面时转，
       # force 所有 HEVC 都转，off 关闭。转码较耗 CPU，同时最多 2 路，转码后从本集开头播放且不能拖动
       MYDOUYIN_WEB_TRANSCODE_H264: "${MYDOUYIN_WEB_TRANSCODE_H264:-auto}"
+      # 可选：VA-API 硬件加速（auto 默认自动探测 /dev/dri/renderD*，vaapi 强制尝试，off 关闭）
+      # MYDOUYIN_WEB_TRANSCODE_HW: "auto"
+      # MYDOUYIN_WEB_VAAPI_DEVICE: "/dev/dri/renderD128"
+    # 若宿主机有 Intel/AMD 核显，可取消注释以下段启用 VA-API 硬解硬编（group_add 用 stat -c '%g' /dev/dri/renderD128 查询）
+    # devices:
+    #   - /dev/dri:/dev/dri
+    # group_add:
+    #   - "937"
     volumes:
       # 可换成独立的宿主机目录，需对 UID:GID 10001:10001 可写。勿与伴侣共用。
       - web-data:/data

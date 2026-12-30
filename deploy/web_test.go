@@ -42,7 +42,7 @@ func TestWebDockerfile(t *testing.T) {
 		"CGO_ENABLED=0", "GOOS=${TARGETOS", "GOARCH=${TARGETARCH", "go build", "-tags mydouyin_web", "-o /out/mydouyin-web ./cmd/mydouyin-web")
 	// The default MYDOUYIN_WEB_TRANSCODE_H264=auto needs ffmpeg in the image (#944).
 	requireWebConfig(t, "runtime", strings.Join(runtime.instructions, "\n"), "ARG APT_MIRROR=", "ARG INSTALL_FFMPEG=1",
-		"apt-get install -y --no-install-recommends ffmpeg", "MYDOUYIN_DATA_DIR=/data",
+		"apt-get install -y --no-install-recommends ffmpeg", "mesa-va-drivers", "intel-media-va-driver", "MYDOUYIN_DATA_DIR=/data",
 		"COPY --from=builder /out/mydouyin-web /usr/local/bin/mydouyin-web", `VOLUME ["/data"]`, "MYDOUYIN_WEB_ADDR=0.0.0.0:8080",
 		`ENTRYPOINT ["/usr/local/bin/mydouyin-web"]`)
 	var user, health string

@@ -33,6 +33,7 @@ func fakeFFmpeg(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
+	t.Setenv("MYDOUYIN_WEB_TRANSCODE_HW", "off")
 	return dir
 }
 
@@ -236,5 +237,92 @@ func TestTranscodeToH264(t *testing.T) {
 	}
 	if got, want := strings.TrimSpace(string(probe)), "codec_name=h264|width=720|height=1280|pix_fmt=yuv420p\ncodec_name=aac"; !strings.HasPrefix(got, want) {
 		t.Fatalf("transcoded streams:\n%s\nwant %s", got, want)
+	}
+}
+
+func fakeVAAPIDevice(t *testing.T) string {
+	t.Helper()
+	dev := filepath.Join(t.TempDir(), "renderD128")
+	if err := os.WriteFile(dev, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dev
+}
+
+func fakeVAAPIFFmpeg(t *testing.T, failVAAPIRun bool) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake ffmpeg is a shell script")
+	}
+	dir := t.TempDir()
+	failBlock := ""
+	if failVAAPIRun {
+		failBlock = "case \" $* \" in *\" h264_vaapi \"*) echo 'vaapi runtime error' >&2; exit 1;; esac\n"
+	}
+	script := "#!/bin/sh\n" +
+		"case \" $* \" in *\" -f null - \"*) exit 0;; esac\n" +
+		"printf '%s\\n---\\n' \"$*\" >> \"" + dir + "/invocations\"\n" +
+		failBlock +
+		"printf ftypisom\n" +
+		"exit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "ffmpeg"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	return dir
+}
+
+func TestTranscodeVAAPI(t *testing.T) {
+	dir := fakeVAAPIFFmpeg(t, false)
+	dev := fakeVAAPIDevice(t)
+	t.Setenv("MYDOUYIN_WEB_TRANSCODE_H264", "auto")
+	t.Setenv("MYDOUYIN_WEB_TRANSCODE_HW", "auto")
+	t.Setenv("MYDOUYIN_WEB_VAAPI_DEVICE", dev)
+	base := server(t, webclient.New(core.Info{MediaBaseURL: "http://127.0.0.1:43123"}, ""))
+	stream(t, t.Context(), base+"/transcode?src="+url.QueryEscape("/media/s/id/stream.m3u8"), http.Header{})
+	inv, err := os.ReadFile(filepath.Join(dir, "invocations"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"-hwaccel vaapi", "-hwaccel_device " + dev, "scale_vaapi=", "h264_vaapi"} {
+		if !strings.Contains(string(inv), want) {
+			t.Fatalf("VA-API ffmpeg arguments lack %q:\n%s", want, inv)
+		}
+	}
+}
+
+func TestTranscodeVAAPIFallbackToSoftware(t *testing.T) {
+	dir := fakeVAAPIFFmpeg(t, true)
+	dev := fakeVAAPIDevice(t)
+	t.Setenv("MYDOUYIN_WEB_TRANSCODE_H264", "auto")
+	t.Setenv("MYDOUYIN_WEB_TRANSCODE_HW", "auto")
+	t.Setenv("MYDOUYIN_WEB_VAAPI_DEVICE", dev)
+	base := server(t, webclient.New(core.Info{MediaBaseURL: "http://127.0.0.1:43123"}, ""))
+	stream(t, t.Context(), base+"/transcode?src="+url.QueryEscape("/media/s/id/stream.m3u8"), http.Header{})
+	inv, err := os.ReadFile(filepath.Join(dir, "invocations"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(inv)
+	if !strings.Contains(text, "h264_vaapi") || !strings.Contains(text, "libx264") {
+		t.Fatalf("expected VA-API attempt followed by libx264 fallback, got:\n%s", text)
+	}
+}
+
+func TestTranscodeHWOff(t *testing.T) {
+	dir := fakeVAAPIFFmpeg(t, false)
+	dev := fakeVAAPIDevice(t)
+	t.Setenv("MYDOUYIN_WEB_TRANSCODE_H264", "auto")
+	t.Setenv("MYDOUYIN_WEB_TRANSCODE_HW", "off")
+	t.Setenv("MYDOUYIN_WEB_VAAPI_DEVICE", dev)
+	base := server(t, webclient.New(core.Info{MediaBaseURL: "http://127.0.0.1:43123"}, ""))
+	stream(t, t.Context(), base+"/transcode?src="+url.QueryEscape("/media/s/id/stream.m3u8"), http.Header{})
+	inv, err := os.ReadFile(filepath.Join(dir, "invocations"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(inv)
+	if strings.Contains(text, "h264_vaapi") || !strings.Contains(text, "libx264") {
+		t.Fatalf("expected software libx264 only when HW=off, got:\n%s", text)
 	}
 }

@@ -2,12 +2,15 @@ package webclient
 
 import (
 	"bytes"
+	"context"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -16,7 +19,11 @@ import (
 // graphics hardware does: the HEVC Video Extension adds no software decoder
 // for them, so such a browser plays the sound with no picture (#944). The
 // gateway can then re-encode the stream to H.264 with the NAS's ffmpeg.
-const transcodeEnv = "MYDOUYIN_WEB_TRANSCODE_H264"
+const (
+	transcodeEnv   = "MYDOUYIN_WEB_TRANSCODE_H264"
+	transcodeHWEnv = "MYDOUYIN_WEB_TRANSCODE_HW"
+	vaapiDeviceEnv = "MYDOUYIN_WEB_VAAPI_DEVICE"
+)
 
 // transcodeState is what /session tells the browser: whether it may switch
 // an HEVC stream to /transcode, always does, or why it cannot.
@@ -36,13 +43,16 @@ const (
 	// transcodeQueueWait lets a new episode take the slot its predecessor's
 	// closing connection frees.
 	transcodeQueueWait = 3 * time.Second
+	// vaapiProbeTimeout bounds the startup probe for a usable VA-API encoder.
+	vaapiProbeTimeout = 3 * time.Second
 )
 
 type transcoder struct {
-	state  transcodeState
-	ffmpeg string
-	media  *url.URL
-	slots  chan struct{}
+	state       transcodeState
+	ffmpeg      string
+	vaapiDevice string
+	media       *url.URL
+	slots       chan struct{}
 }
 
 func newTranscoder(media *url.URL) *transcoder {
@@ -71,7 +81,120 @@ func newTranscoder(media *url.URL) *transcoder {
 		return t
 	}
 	t.ffmpeg = ffmpeg
+	hwRaw := os.Getenv(transcodeHWEnv)
+	switch strings.ToLower(strings.TrimSpace(hwRaw)) {
+	case "", "auto":
+		t.vaapiDevice = detectVAAPIDevice(ffmpeg, false)
+	case "vaapi":
+		t.vaapiDevice = detectVAAPIDevice(ffmpeg, true)
+	case "0", "false", "off", "no", "none", "software":
+		// Explicitly disabled; use software libx264.
+	default:
+		log.Printf("%s=%q 无效，可选 auto、vaapi、off；已回退至软件转码", transcodeHWEnv, hwRaw)
+	}
 	return t
+}
+
+func detectVAAPIDevice(ffmpeg string, explicitMode bool) string {
+	var candidates []string
+	if envDev := strings.TrimSpace(os.Getenv(vaapiDeviceEnv)); envDev != "" {
+		candidates = []string{envDev}
+	} else {
+		candidates, _ = filepath.Glob("/dev/dri/renderD*")
+		sort.Strings(candidates)
+	}
+	if len(candidates) == 0 {
+		if explicitMode {
+			log.Printf("未找到 VA-API 渲染设备（/dev/dri/renderD*），已回退至软件转码")
+		}
+		return ""
+	}
+	var lastErr string
+	for _, dev := range candidates {
+		f, err := os.OpenFile(dev, os.O_RDWR, 0)
+		if err != nil {
+			lastErr = dev + ": " + err.Error() + "（请检查容器 group_add 与设备权限）"
+			continue
+		}
+		_ = f.Close()
+		if errMsg := probeVAAPI(ffmpeg, dev); errMsg != "" {
+			lastErr = dev + ": " + errMsg
+			continue
+		}
+		log.Printf("H.264 转码已启用 VA-API 硬件加速（%s）", dev)
+		return dev
+	}
+	log.Printf("VA-API 硬件加速探测失败，已回退至软件转码：%s", lastErr)
+	return ""
+}
+
+func probeVAAPI(ffmpeg, dev string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), vaapiProbeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpeg,
+		"-nostdin", "-hide_banner", "-loglevel", "error",
+		"-init_hw_device", "vaapi=va:"+dev,
+		"-filter_hw_device", "va",
+		"-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.1:r=10",
+		"-vf", "format=nv12,hwupload",
+		"-c:v", "h264_vaapi", "-frames:v", "1",
+		"-f", "null", "-")
+	var stderr tail
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return err.Error() + " " + msg
+		}
+		return err.Error()
+	}
+	return ""
+}
+
+func softwareArgs(src string) []string {
+	return []string{
+		"-nostdin", "-hide_banner", "-loglevel", "error",
+		// The HLS demuxer follows the playlists core wrote; allow nothing but
+		// plain HTTP to reach it, so no file:, pipe: or other protocols.
+		"-protocol_whitelist", "http,tcp",
+		"-i", src,
+		"-map", "0:v:0", "-map", "0:a:0?",
+		"-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
+		"-vf", "scale=w='min(iw,1280)':h='min(ih,1280)':force_original_aspect_ratio=decrease:force_divisible_by=2",
+		// A fragment closes at each keyframe; every 2 s starts playback soon.
+		"-force_key_frames", "expr:gte(t,n_forced*2)",
+		"-c:a", "aac", "-b:a", "128k",
+		"-movflags", "frag_keyframe+empty_moov+default_base_moof",
+		"-f", "mp4", "pipe:1",
+	}
+}
+
+func vaapiArgs(src, dev string) []string {
+	return []string{
+		"-nostdin", "-hide_banner", "-loglevel", "error",
+		"-protocol_whitelist", "http,tcp",
+		"-hwaccel", "vaapi", "-hwaccel_device", dev, "-hwaccel_output_format", "vaapi",
+		"-i", src,
+		"-map", "0:v:0", "-map", "0:a:0?",
+		"-vf", "scale_vaapi=w='min(iw,1280)':h='min(ih,1280)':force_original_aspect_ratio=decrease:force_divisible_by=2:format=nv12",
+		"-c:v", "h264_vaapi", "-qp", "23",
+		"-force_key_frames", "expr:gte(t,n_forced*2)",
+		"-c:a", "aac", "-b:a", "128k",
+		"-movflags", "frag_keyframe+empty_moov+default_base_moof",
+		"-f", "mp4", "pipe:1",
+	}
+}
+
+func (t *transcoder) runFFmpeg(ctx context.Context, w http.ResponseWriter, src string, args []string) (bool, string, error) {
+	cmd := exec.CommandContext(ctx, t.ffmpeg, args...)
+	cmd.WaitDelay = 2 * time.Second
+	out := &streamWriter{w: w}
+	var stderr tail
+	cmd.Stdout, cmd.Stderr = out, &stderr
+	err := cmd.Run()
+	// ffmpeg names its input in errors; the signed query must stay out of logs.
+	msg := strings.ReplaceAll(strings.TrimSpace(stderr.String()), src, "<source>")
+	return out.wrote, msg, err
 }
 
 // source maps the browser's /media/ URL of a stream to core's media server.
@@ -115,33 +238,26 @@ func (t *transcoder) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case <-ctx.Done():
 		return
 	}
-	cmd := exec.CommandContext(ctx, t.ffmpeg,
-		"-nostdin", "-hide_banner", "-loglevel", "error",
-		// The HLS demuxer follows the playlists core wrote; allow nothing but
-		// plain HTTP to reach it, so no file:, pipe: or other protocols.
-		"-protocol_whitelist", "http,tcp",
-		"-i", src,
-		"-map", "0:v:0", "-map", "0:a:0?",
-		"-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
-		"-vf", "scale=w='min(iw,1280)':h='min(ih,1280)':force_original_aspect_ratio=decrease:force_divisible_by=2",
-		// A fragment closes at each keyframe; every 2 s starts playback soon.
-		"-force_key_frames", "expr:gte(t,n_forced*2)",
-		"-c:a", "aac", "-b:a", "128k",
-		"-movflags", "frag_keyframe+empty_moov+default_base_moof",
-		"-f", "mp4", "pipe:1")
-	cmd.WaitDelay = 2 * time.Second
-	out := &streamWriter{w: w}
-	var stderr tail
-	cmd.Stdout, cmd.Stderr = out, &stderr
 	w.Header().Set("Content-Type", "video/mp4")
-	err := cmd.Run()
+	var (
+		wrote bool
+		msg   string
+		err   error
+	)
+	if t.vaapiDevice != "" {
+		wrote, msg, err = t.runFFmpeg(ctx, w, src, vaapiArgs(src, t.vaapiDevice))
+		if err != nil && ctx.Err() == nil && !wrote {
+			log.Printf("VA-API 转码失败，已回退至软件转码：%v %s", err, msg)
+			wrote, msg, err = t.runFFmpeg(ctx, w, src, softwareArgs(src))
+		}
+	} else {
+		wrote, msg, err = t.runFFmpeg(ctx, w, src, softwareArgs(src))
+	}
 	if err == nil || ctx.Err() != nil {
 		return
 	}
-	// ffmpeg names its input in errors; the signed query must stay out of logs.
-	msg := strings.ReplaceAll(strings.TrimSpace(stderr.String()), src, "<source>")
 	log.Printf("H.264 转码失败：%v %s", err, msg)
-	if !out.wrote {
+	if !wrote {
 		w.Header().Del("Content-Type")
 		http.Error(w, "H.264 转码失败", http.StatusBadGateway)
 	}
